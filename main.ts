@@ -34,6 +34,7 @@ const scratch = {
   fwdC: new Float64Array(64 * 128),
   bwdC: new Float64Array(64 * 128),
   preF: new Float64Array(128),
+  fillDiff: new Float64Array(256),
   canEmpty: new Uint8Array(128),
   fillMark: new Int32Array(129),
 };
@@ -46,6 +47,7 @@ function ensureScratch(L, k) {
     scratch.canEmpty = new Uint8Array(n);
     scratch.fillMark = new Int32Array(n + 1);
     scratch.preF = new Float64Array(n);
+    scratch.fillDiff = new Float64Array(n + 1);
   }
   if ((k + 1) * (L + 2) > scratch.fwd.length) {
     const n = (k + 1) * (L + 2) + 1024;
@@ -190,13 +192,9 @@ function weightedLineMarginals(line, clue, wFill, outProb) {
   const total = fwdC[k * W1 + L];
   if (!(total > 0)) return false;
   // bwdC[k][i]: product of wEmpty over [i,L) when no FILLED there.
-  for (let i = 0; i <= L; i++) {
-    let w = 1;
-    for (let t = i; t < L; t++) {
-      if (line[t] === FILLED) { w = 0; break; }
-      w *= wE(t);
-    }
-    bwdC[k * W2 + i] = w;
+  bwdC[k * W2 + L] = 1;
+  for (let i = L - 1; i >= 0; i--) {
+    bwdC[k * W2 + i] = line[i] === FILLED ? 0 : wE(i) * bwdC[k * W2 + i + 1];
   }
   for (let j = k - 1; j >= 0; j--) {
     const len = clue[j];
@@ -212,26 +210,35 @@ function weightedLineMarginals(line, clue, wFill, outProb) {
       bwdC[base + i] = v;
     }
   }
+  // fillSum[c]: sum over placements covering c. Each placement (j,s) adds
+  // the same value to every cell in [s,e): distribute with a difference
+  // array, so the marginals cost O(k*L) per line instead of O(k*L^2).
+  const { fillDiff } = scratch;
+  fillDiff.fill(0, 0, L + 1);
+  for (let j = 0; j < k; j++) {
+    const len = clue[j];
+    for (let s = 0; s + len <= L; s++) {
+      const e = s + len;
+      if (!noEmpty(s, e)) continue;
+      const left = j === 0
+        ? s === 0 ? 1 : line[s - 1] !== FILLED ? fwdC[s - 1] * wE(s - 1) : 0
+        : s === 0 ? 0 : line[s - 1] !== FILLED ? fwdC[j * W1 + s - 1] * wE(s - 1) : 0;
+      if (!left) continue;
+      const right = j === k - 1
+        ? e === L ? 1 : line[e] !== FILLED ? bwdC[k * W2 + e + 1] * wE(e) : 0
+        : e >= L ? 0 : line[e] !== FILLED ? bwdC[(j + 1) * W2 + e + 1] * wE(e) : 0;
+      if (!right) continue;
+      const v = left * blockW(s, e) * right;
+      fillDiff[s] += v;
+      fillDiff[e] -= v;
+    }
+  }
+  let fillRun = 0;
   for (let c = 0; c < L; c++) {
+    fillRun += fillDiff[c];
     if (line[c] === FILLED) { outProb[c] = 1; continue; }
     if (line[c] === EMPTY) { outProb[c] = 0; continue; }
-    let fillSum = 0;
-    for (let j = 0; j < k; j++) {
-      const len = clue[j];
-      for (let s = c - len + 1; s <= c; s++) {
-        const e = s + len;
-        if (s < 0 || e > L || !noEmpty(s, e)) continue;
-        const left = j === 0
-          ? s === 0 ? 1 : line[s - 1] !== FILLED ? fwdC[s - 1] * wE(s - 1) : 0
-          : s === 0 ? 0 : line[s - 1] !== FILLED ? fwdC[j * W1 + s - 1] * wE(s - 1) : 0;
-        if (!left) continue;
-        const right = j === k - 1
-          ? e === L ? 1 : line[e] !== FILLED ? bwdC[k * W2 + e + 1] * wE(e) : 0
-          : e >= L ? 0 : line[e] !== FILLED ? bwdC[(j + 1) * W2 + e + 1] * wE(e) : 0;
-        if (!right) continue;
-        fillSum += left * blockW(s, e) * right;
-      }
-    }
+    const fillSum = fillRun;
     let emptySum = 0;
     for (let j = 0; j <= k; j++) {
       emptySum += fwdC[j * W1 + c] * bwdC[j * W2 + c + 1] * wE(c);
@@ -486,7 +493,10 @@ function dfs(p, grid, depth, belief, dirty = null) {
     if (nodes > nodeLimit || work > workLimit) return null;
   }
   // Refine beliefs; a child node inherits and refines further.
-  const sweeps = depth === 0 ? 4 : 1;
+  // Only the root refines: a sweep costs ~all lines' weighted marginals,
+  // and at every node it dominated the wall (803 sweeps per large puzzle).
+  // Root beliefs are enough to order branches; deeper nodes reuse them.
+  const sweeps = depth === 0 ? 4 : 0;
   for (let s = 0; s < sweeps; s++) {
     bpSweeps++;
     const delta = bpSweep(p, grid, belief);
@@ -570,7 +580,11 @@ const ids = readdirSync(I).sort();
 for (const id of ids) {
   const p = readPuzzle(readFileSync(join(I, id, 'puzzle.txt'), 'utf8'));
   const side = Math.max(p.width, p.height);
-  const budget = side <= 30 ? 3000 : side <= 50 ? 120000 : 600000;
+  // Work/node budgets per puzzle, by size. Large puzzles are capped hard:
+  // they do not solve within any affordable budget (800 nodes / 3000 nodes
+  // both fail), so their spend is bounded to keep the whole set far inside
+  // the 60 s wall. Medium budgets have headroom over practice usage (64k).
+  const budget = side <= 30 ? 3000 : side <= 50 ? 200000 : 100000;
   const nlimit = side <= 30 ? 200 : side <= 50 ? 600 : 800;
   const grid = solveOne(p, budget, nlimit);
   mkdirSync(join(O, id), { recursive: true });
