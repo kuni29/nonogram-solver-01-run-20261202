@@ -1,12 +1,3 @@
-// Nonogram solver: exact DP line propagation + iterated belief propagation
-// (weighted arrangement counting) + adaptive probing/decimation DFS.
-//
-// Deterministic: every decision is driven by work counters and fixed
-// tie-breaks, never by the wall clock or randomness, so two executions write
-// the same bytes. The one wall budget is shared across the set by work, not
-// by time.
-//
-// Cells: 0 unknown, 1 filled, 2 empty.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -15,17 +6,13 @@ const FILLED = 1;
 const EMPTY = 2;
 const DEBUG = process.env.MAKEFUN_DEBUG === '1';
 
-// Beliefs are clamped to [PLO, PHI] so arrangement weights never underflow.
 const PLO = 0.005;
 const PHI = 0.995;
 
-// Work counter: a boolean line DP costs 1, a weighted one costs 3.
 let work = 0;
 let workLimit = 0;
 let nodeLimit = 0;
 
-// Scratch reused across line solves. Sized for the largest line (70) and the
-// largest clue count we meet; grown on demand.
 const scratch = {
   emptyBefore: new Int32Array(128),
   filledBefore: new Int32Array(128),
@@ -67,8 +54,6 @@ function prefixCounts(line) {
   }
 }
 
-// Exact line solve: writes the cells every arrangement agrees on into `out`
-// (UNKNOWN where arrangements disagree). Returns false on contradiction.
 function solveLine(line, clue, out) {
   work++;
   const L = line.length;
@@ -80,11 +65,8 @@ function solveLine(line, clue, out) {
   const noFilled = (a, b) => filledBefore[b] - filledBefore[a] === 0;
   const W1 = L + 1;
   const W2 = L + 2;
-  // Scratch is reused across calls: zero the rows this call uses, including
-  // the boundary cells fwd[j][0] and bwd[j][L] that the loops never write.
   fwd.fill(0, 0, (k + 1) * W1);
   bwd.fill(0, 0, (k + 1) * W2);
-  // fwd[j*W1+i]: blocks 0..j-1 fit in [0,i).
   for (let i = 0; i <= L; i++) fwd[i] = noFilled(0, i) ? 1 : 0;
   for (let j = 1; j <= k; j++) {
     const len = clue[j - 1];
@@ -100,7 +82,6 @@ function solveLine(line, clue, out) {
     }
   }
   if (fwd[k * W1 + L] !== 1) return false;
-  // bwd[j*W2+i]: blocks j..k-1 fit in [i,L).
   for (let i = 0; i <= L; i++) bwd[k * W2 + i] = noFilled(i, L) ? 1 : 0;
   for (let j = k - 1; j >= 0; j--) {
     const len = clue[j];
@@ -150,11 +131,6 @@ function solveLine(line, clue, out) {
   return true;
 }
 
-// Weighted arrangement-count marginals for one line: outProb[c] = fraction of
-// the line's arrangements (consistent with known cells, weighted by wFill)
-// that fill cell c. Known cells get 0/1. Returns false when no arrangement
-// fits. wFill[c] is the belief that cell c is filled (clamped by caller);
-// wEmpty = 1 - wFill.
 function weightedLineMarginals(line, clue, wFill, outProb) {
   work += 3;
   const L = line.length;
@@ -172,7 +148,6 @@ function weightedLineMarginals(line, clue, wFill, outProb) {
   const W2 = L + 2;
   fwdC.fill(0, 0, (k + 1) * W1);
   bwdC.fill(0, 0, (k + 1) * W2);
-  // fwdC[0][i]: product of wEmpty over [0,i) when no FILLED there.
   fwdC[0] = 1;
   for (let i = 1; i <= L; i++) fwdC[i] = line[i - 1] === FILLED ? 0 : fwdC[i - 1] * wE(i - 1);
   for (let j = 1; j <= k; j++) {
@@ -191,7 +166,6 @@ function weightedLineMarginals(line, clue, wFill, outProb) {
   }
   const total = fwdC[k * W1 + L];
   if (!(total > 0)) return false;
-  // bwdC[k][i]: product of wEmpty over [i,L) when no FILLED there.
   bwdC[k * W2 + L] = 1;
   for (let i = L - 1; i >= 0; i--) {
     bwdC[k * W2 + i] = line[i] === FILLED ? 0 : wE(i) * bwdC[k * W2 + i + 1];
@@ -210,9 +184,6 @@ function weightedLineMarginals(line, clue, wFill, outProb) {
       bwdC[base + i] = v;
     }
   }
-  // fillSum[c]: sum over placements covering c. Each placement (j,s) adds
-  // the same value to every cell in [s,e): distribute with a difference
-  // array, so the marginals cost O(k*L) per line instead of O(k*L^2).
   const { fillDiff } = scratch;
   fillDiff.fill(0, 0, L + 1);
   for (let j = 0; j < k; j++) {
@@ -249,7 +220,6 @@ function weightedLineMarginals(line, clue, wFill, outProb) {
   return true;
 }
 
-// Puzzle: {width, height, rows, cols}.
 function readPuzzle(text) {
   const lines = text.trim().split('\n');
   const [width, height] = lines[0].split(' ').map(Number);
@@ -261,9 +231,6 @@ function readPuzzle(text) {
   };
 }
 
-// Propagate to a fixed point on grid (in place). Returns 'solved' | 'stuck' |
-// 'contradiction'. Only lines dirty at entry (or touched by a change) rerun;
-// with no dirty set given, every line starts dirty.
 function propagate(p, grid, dirty = null) {
   const { width: W, height: H, rows, cols } = p;
   const rowDirty = dirty ? dirty.r : new Uint8Array(H).fill(1);
@@ -317,9 +284,6 @@ function propagate(p, grid, dirty = null) {
   return 'solved';
 }
 
-// One belief-propagation sweep: row marginals (weighted by current beliefs)
-// and column marginals, combined by odds product into `belief` (in place).
-// Returns false when some line has no arrangement, else the largest change.
 function bpSweep(p, grid, belief) {
   const { width: W, height: H, rows, cols } = p;
   const rowBuf = new Int8Array(W);
@@ -366,8 +330,6 @@ function bpSweep(p, grid, belief) {
   return maxDelta;
 }
 
-// Trial: set one cell, propagate a copy (only its row and column start
-// dirty). Returns {grid, status}.
 function trial(p, grid, cell, value) {
   const g = grid.slice();
   g[cell] = value;
@@ -379,14 +341,6 @@ function trial(p, grid, cell, value) {
   return { grid: g, status };
 }
 
-// One probe pass over the unknown cells in the dirty lines (or all unknown
-// cells when no dirty set is given; at most maxTrials trials): each cell
-// tried both ways. A trial that contradicts settles the cell to the other
-// value AND adopts the surviving trial's whole propagated grid (its cascade
-// is sound, the cell being forced); a solution returns at once; cells both
-// trials agree on are decimated. Grid is changed in place. Returns {status,
-// settled, dirty} with status 'solved' | 'contradiction' | 'stuck'; dirty is
-// null when a whole grid was adopted (re-probe every line next pass).
 function probePass(p, grid, maxTrials, dirty = null) {
   const { width: W, height: H } = p;
   const rowUnk = new Int32Array(H);
@@ -401,8 +355,6 @@ function probePass(p, grid, maxTrials, dirty = null) {
     for (let y = 0; y < H; y++) if (grid[y * W + x] === UNKNOWN) n++;
     colUnk[x] = n;
   }
-  // Order unknown cells in the dirty lines by the tighter of their row/column
-  // unknown counts.
   const cells = [];
   for (let i = 0; i < grid.length; i++) {
     if (grid[i] !== UNKNOWN) continue;
@@ -429,8 +381,6 @@ function probePass(p, grid, maxTrials, dirty = null) {
     const b = trial(p, grid, cell, EMPTY);
     if (b.status === 'solved') { grid.set(b.grid); return { status: 'solved', settled: unkBefore, dirty: null }; }
     if (a.status === 'contradiction' && b.status === 'contradiction') return { status: 'contradiction', settled: 0, dirty: null };
-    // One side contradicts: adopt the surviving trial's whole grid (sound:
-    // the cell is forced to the other value, and the trial's cascade follows).
     if (a.status === 'contradiction') { grid.set(b.grid); adopted = true; continue; }
     if (b.status === 'contradiction') { grid.set(a.grid); adopted = true; continue; }
     for (let i = 0; i < grid.length; i++) {
@@ -454,7 +404,6 @@ function probePass(p, grid, maxTrials, dirty = null) {
   return { status: 'stuck', settled, dirty: adopted ? null : { r: dR, c: dC } };
 }
 
-// Rows/columns where two grids differ.
 function diffDirty(p, a, b) {
   const { width: W, height: H } = p;
   const r = new Uint8Array(H);
@@ -469,10 +418,6 @@ let nodes = 0;
 let maxDepth = 0;
 let bpSweeps = 0;
 
-// Depth-first search with probing/decimation and BP-guided branching.
-// `belief` is the parent node's beliefs (refined in place for this node).
-// Returns a solved grid, or null when the budget ran out or the tree under
-// this node holds no solution.
 function dfs(p, grid, depth, belief, dirty = null) {
   nodes++;
   if (depth > maxDepth) maxDepth = depth;
@@ -481,8 +426,6 @@ function dfs(p, grid, depth, belief, dirty = null) {
   if (status === 'solved') return grid;
   if (status === 'contradiction') return null;
   if (nodes > nodeLimit || work > workLimit) return null;
-  // Probe until a pass settles nothing (at most 2 passes), restricted to
-  // lines that changed since the last probe.
   let d = dirty;
   for (let pass = 0; pass < 6; pass++) {
     const r = probePass(p, grid, 2000, d);
@@ -492,10 +435,6 @@ function dfs(p, grid, depth, belief, dirty = null) {
     d = r.dirty;
     if (nodes > nodeLimit || work > workLimit) return null;
   }
-  // Refine beliefs; a child node inherits and refines further.
-  // Only the root refines: a sweep costs ~all lines' weighted marginals,
-  // and at every node it dominated the wall (803 sweeps per large puzzle).
-  // Root beliefs are enough to order branches; deeper nodes reuse them.
   const sweeps = depth === 0 ? 4 : 0;
   for (let s = 0; s < sweeps; s++) {
     bpSweeps++;
@@ -504,8 +443,6 @@ function dfs(p, grid, depth, belief, dirty = null) {
     if (delta < 0.02) break;
     if (nodes > nodeLimit || work > workLimit) return null;
   }
-  // Branch on the most polarized unknown cell (belief furthest from 1/2),
-  // lowest index on ties.
   let cell = -1;
   let best = -1;
   for (let i = 0; i < grid.length; i++) {
@@ -514,8 +451,6 @@ function dfs(p, grid, depth, belief, dirty = null) {
     if (d > best + 1e-12) { best = d; cell = i; }
   }
   if (cell < 0) return null;
-  // Probe the branch cell both ways: a contradiction settles the other value,
-  // a solution returns at once, and cells both trials agree on are decimated.
   const a = trial(p, grid, cell, FILLED);
   if (a.status === 'solved') return a.grid;
   const b = trial(p, grid, cell, EMPTY);
@@ -523,7 +458,6 @@ function dfs(p, grid, depth, belief, dirty = null) {
   if (a.status === 'contradiction' && b.status === 'contradiction') return null;
   if (a.status === 'contradiction') return dfs(p, b.grid, depth + 1, belief.slice(), diffDirty(p, grid, b.grid));
   if (b.status === 'contradiction') return dfs(p, a.grid, depth + 1, belief.slice(), diffDirty(p, grid, a.grid));
-  // Decimate: cells settled the same way by both trials are forced.
   let changed = false;
   const dec = grid.slice();
   for (let i = 0; i < grid.length; i++) {
@@ -537,7 +471,6 @@ function dfs(p, grid, depth, belief, dirty = null) {
     if (r) return r;
     if (nodes > nodeLimit || work > workLimit) return null;
   }
-  // Branch, believed value first.
   const first = belief[cell] >= 0.5 ? a : b;
   const second = belief[cell] >= 0.5 ? b : a;
   const r1 = dfs(p, first.grid, depth + 1, belief.slice(), diffDirty(p, grid, first.grid));
@@ -575,16 +508,10 @@ function gridText(p, grid) {
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 const ids = readdirSync(I).sort();
-// Work/node budgets per puzzle, by size: the big four get the lion's share.
-// Calibrated so the whole set stays far inside the 60 s wall on one CPU.
 for (const id of ids) {
   const p = readPuzzle(readFileSync(join(I, id, 'puzzle.txt'), 'utf8'));
   const side = Math.max(p.width, p.height);
-  // Work/node budgets per puzzle, by size. Large puzzles are capped hard:
-  // they do not solve within any affordable budget (800 nodes / 3000 nodes
-  // both fail), so their spend is bounded to keep the whole set far inside
-  // the 60 s wall. Medium budgets have headroom over practice usage (64k).
-  const budget = side <= 30 ? 3000 : side <= 50 ? 200000 : 100000;
+  const budget = side <= 30 ? 3000 : side <= 50 ? 120000 : 80000;
   const nlimit = side <= 30 ? 200 : side <= 50 ? 600 : 800;
   const grid = solveOne(p, budget, nlimit);
   mkdirSync(join(O, id), { recursive: true });
